@@ -108,7 +108,37 @@ def build_app() -> Any:
         storage=MemoryStorage(),
         adapter=CloudAdapter(),
     )
-    connection_name = os.environ.get("AAD_CONNECTION_NAME", "")
+    connection_name = os.environ.get("AAD_CONNECTION_NAME", "graph")
+
+    # PD-01 / WI-01: try to register the SDK ``UserAuthorization`` middleware
+    # so the platform drives the OAuthCard + signin/* lifecycle. The SDK
+    # surface is still pre-1.0 (see WI-01); if any of the import/attribute
+    # access/constructor calls fails, fall back to the manual signin/* invoke
+    # handlers from Phase 5 (which remain wired below as the default path).
+    #
+    # Auto-replay is intentionally NOT enabled: per DD-07 we keep the
+    # require-resend SSO semantics so the bot never buffers original
+    # activities (no-storage contract).
+    use_user_auth_middleware = False
+    try:
+        from microsoft.agents.hosting.core import (  # type: ignore[import-not-found]
+            UserAuthorization,
+        )
+
+        agent_app.user_authorization = UserAuthorization(  # type: ignore[attr-defined]
+            connection_name=connection_name,
+            auto_sign_in=False,
+        )
+        use_user_auth_middleware = True
+        logger.info(
+            "UserAuthorization middleware registered (auto-replay disabled, DD-07)"
+        )
+    except (ImportError, AttributeError, TypeError) as exc:
+        logger.warning(
+            "UserAuthorization middleware unavailable (%s); "
+            "falling back to manual signin/* invoke handlers (Phase 5 path)",
+            exc,
+        )
 
     @agent_app.activity("message")  # type: ignore[misc]
     async def on_message(context: Any, state: Any) -> None:  # noqa: ARG001
@@ -145,19 +175,23 @@ def build_app() -> Any:
                 "value": {},
             }
 
-        if name == "signin/tokenExchange":
-            ok = await sso.handle_signin_token_exchange(
-                value if isinstance(value, dict) else {},
-                _get_oid(context),
-            )
-            return {"status_code": 200 if ok else 412, "value": {}}
+        # When the SDK ``UserAuthorization`` middleware is active it owns the
+        # signin/* lifecycle; defer to it. Otherwise route to the Phase 5
+        # manual handlers in :mod:`teams_bot.sso`.
+        if not use_user_auth_middleware:
+            if name == "signin/tokenExchange":
+                ok = await sso.handle_signin_token_exchange(
+                    value if isinstance(value, dict) else {},
+                    _get_oid(context),
+                )
+                return {"status_code": 200 if ok else 412, "value": {}}
 
-        if name == "signin/verifyState":
-            ok = await sso.handle_signin_verify_state(
-                value if isinstance(value, dict) else {},
-                _get_oid(context),
-            )
-            return {"status_code": 200 if ok else 412, "value": {}}
+            if name == "signin/verifyState":
+                ok = await sso.handle_signin_verify_state(
+                    value if isinstance(value, dict) else {},
+                    _get_oid(context),
+                )
+                return {"status_code": 200 if ok else 412, "value": {}}
 
         return {"status_code": 501, "value": {}}
 

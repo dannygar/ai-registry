@@ -181,9 +181,15 @@ async def run_turn(
         return
 
     # Search branch: placeholder + streaming partials + final results card.
+    fallback_marker = decision.get("fallback")
+    header_note: str | None = None
+    if fallback_marker == "foundry_unhealthy":
+        header_note = "Clarifier unavailable; running broad search."
     try:
         placeholder = await ctx.send_activity(
-            cards.build_progress_card({}, state=prior)
+            cards.build_progress_card(
+                {}, state=prior, header_note=header_note
+            )
         )
 
         async def on_partial(progress: dict, failed: list[str]) -> None:
@@ -195,6 +201,7 @@ async def run_turn(
                         progress,
                         state=prior,
                         message_id=getattr(placeholder, "id", None),
+                        header_note=header_note,
                     ),
                 )
             except Exception:  # noqa: BLE001 — partial updates are best-effort

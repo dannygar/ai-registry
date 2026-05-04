@@ -209,3 +209,93 @@ async def test_schema_invalid_response_returns_safe_fallback() -> None:
 
     out = await clarifier.run_clarifier(user_text="x", prior={})
     assert out == {"filters": {}, "action": "search", "ask": None}
+
+
+# --- WI-10: transient-failure counter & foundry_unhealthy fallback -----------
+
+
+class ServiceRequestError(Exception):
+    """Stand-in for azure.core.exceptions.ServiceRequestError (matched by name)."""
+
+
+class _Http503(Exception):
+    """HTTP 5xx error \u2014 ``_is_transient_error`` matches via ``status_code``."""
+
+    status_code = 503
+
+
+@pytest.fixture(autouse=True)
+def _reset_counter() -> None:
+    """Reset the module-level consecutive-failure counter between tests."""
+    from teams_bot import clarifier
+
+    clarifier._reset_failure_counter()
+    yield
+    clarifier._reset_failure_counter()
+
+
+def _install_failing_client(exc: Exception) -> None:
+    """Install an AIProjectClient factory whose ``__aenter__`` raises ``exc``."""
+
+    class _Boom:
+        async def __aenter__(self) -> "_Boom":
+            raise exc
+
+        async def __aexit__(self, *_a: Any) -> None:
+            return None
+
+    _install_client(lambda **_kw: _Boom())
+
+
+async def test_three_consecutive_transient_failures_returns_foundry_unhealthy() -> None:
+    from teams_bot import clarifier
+
+    _install_failing_client(ServiceRequestError("network down"))
+
+    out1 = await clarifier.run_clarifier(user_text="x", prior={})
+    out2 = await clarifier.run_clarifier(user_text="x", prior={})
+    out3 = await clarifier.run_clarifier(user_text="x", prior={})
+
+    # First two: plain safe fallback.
+    assert out1 == {"filters": {}, "action": "search", "ask": None}
+    assert out2 == {"filters": {}, "action": "search", "ask": None}
+    # Third: hard fallback signals foundry_unhealthy to the UX layer.
+    assert out3["fallback"] == "foundry_unhealthy"
+    assert out3["action"] == "search"
+
+
+async def test_successful_call_between_failures_resets_counter() -> None:
+    from teams_bot import clarifier
+
+    # First two: transient failures.
+    _install_failing_client(_Http503())
+    await clarifier.run_clarifier(user_text="x", prior={})
+    await clarifier.run_clarifier(user_text="x", prior={})
+
+    # Third: a successful call resets the counter.
+    valid = {"filters": {}, "action": "search", "ask": None}
+    agents_api = _FakeAgentsAPI(_FakeRun("ok"), json.dumps(valid))
+    _install_client(lambda **_kw: _FakeClient(agents_api))
+    out_ok = await clarifier.run_clarifier(user_text="x", prior={})
+    assert out_ok == {"filters": {}, "action": "search", "ask": None}
+    assert "fallback" not in out_ok
+
+    # Now two more transient failures \u2014 should NOT trigger foundry_unhealthy
+    # because the counter was reset by the success above.
+    _install_failing_client(_Http503())
+    out_a = await clarifier.run_clarifier(user_text="x", prior={})
+    out_b = await clarifier.run_clarifier(user_text="x", prior={})
+    assert "fallback" not in out_a
+    assert "fallback" not in out_b
+
+
+async def test_non_transient_error_does_not_increment_counter() -> None:
+    from teams_bot import clarifier
+
+    # ValueError is not in the transient allow-list \u2014 each call is a plain
+    # safe fallback, never escalates to foundry_unhealthy regardless of count.
+    _install_failing_client(ValueError("bad data"))
+
+    for _ in range(5):
+        out = await clarifier.run_clarifier(user_text="x", prior={})
+        assert "fallback" not in out

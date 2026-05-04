@@ -29,6 +29,8 @@ import os
 import pathlib
 from typing import Any
 
+from teams_bot import telemetry
+
 logger = logging.getLogger(__name__)
 
 
@@ -43,6 +45,66 @@ _SAFE_FALLBACK: dict[str, Any] = {
 # longer means the bot should give up and fall through to fan-out.
 _RUN_POLL_TIMEOUT_SEC = 30.0
 _RUN_POLL_INTERVAL_SEC = 0.5
+
+# WI-10: graceful-degradation counter. Increments on each Foundry transient
+# failure (HTTP 5xx, timeout, network error); resets on any successful run.
+# At >= 3 consecutive transient failures the clarifier returns a hard
+# fallback so the UI can warn the user that clarification is unavailable.
+_FOUNDRY_UNHEALTHY_THRESHOLD = 3
+_consecutive_foundry_failures = 0
+
+
+def _reset_failure_counter() -> None:
+    global _consecutive_foundry_failures
+    _consecutive_foundry_failures = 0
+
+
+def _record_transient_failure() -> int:
+    global _consecutive_foundry_failures
+    _consecutive_foundry_failures += 1
+    return _consecutive_foundry_failures
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    """Return True for HTTP 5xx, timeouts, and network errors.
+
+    Identification is by ``status_code`` attribute (Azure SDK
+    ``HttpResponseError``) plus a small allow-list of well-known transport
+    exception class names so the check works without importing the
+    underlying SDKs.
+    """
+    if isinstance(exc, asyncio.TimeoutError):
+        return True
+    status = getattr(exc, "status_code", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    if isinstance(status, int) and 500 <= status < 600:
+        return True
+    transient_names = {
+        "ServiceRequestError",
+        "ServiceResponseError",
+        "ConnectionError",
+        "ClientConnectorError",
+        "ClientOSError",
+        "ServerDisconnectedError",
+        "TimeoutError",
+    }
+    return type(exc).__name__ in transient_names
+
+
+def _safe_fallback(reason: str, *, foundry_unhealthy: bool = False) -> dict:
+    """Emit a clarifier-dropoff event and return the safe fallback decision."""
+    telemetry.emit_event(
+        telemetry.EVT_CLARIFIER_DROPOFF, {"reason": reason}
+    )
+    if foundry_unhealthy:
+        return {
+            "filters": {},
+            "action": "search",
+            "ask": None,
+            "fallback": "foundry_unhealthy",
+        }
+    return dict(_SAFE_FALLBACK)
 
 
 def _load_schema() -> dict[str, Any]:
@@ -92,13 +154,13 @@ async def run_clarifier(*, user_text: str, prior: dict) -> dict:
         endpoint = os.environ["FOUNDRY_PROJECT_ENDPOINT"]
     except KeyError as exc:
         logger.warning("clarifier env missing: %s; using safe fallback", exc)
-        return dict(_SAFE_FALLBACK)
+        return _safe_fallback("missing_env")
 
     try:
         schema = _load_schema()
     except (OSError, json.JSONDecodeError) as exc:
         logger.warning("clarifier schema unreadable: %s; safe fallback", exc)
-        return dict(_SAFE_FALLBACK)
+        return _safe_fallback("schema_unreadable")
 
     message_body = json.dumps(
         {
@@ -112,13 +174,13 @@ async def run_clarifier(*, user_text: str, prior: dict) -> dict:
         from azure.ai.projects.aio import AIProjectClient
     except ImportError as exc:
         logger.warning("azure.ai.projects not importable: %s; safe fallback", exc)
-        return dict(_SAFE_FALLBACK)
+        return _safe_fallback("sdk_unavailable")
 
     try:
         import jsonschema
     except ImportError as exc:
         logger.warning("jsonschema not importable: %s; safe fallback", exc)
-        return dict(_SAFE_FALLBACK)
+        return _safe_fallback("sdk_unavailable")
 
     credential = _build_credential()
     try:
@@ -134,16 +196,23 @@ async def run_clarifier(*, user_text: str, prior: dict) -> dict:
                 )
     except Exception as exc:  # noqa: BLE001 - all errors degrade to fallback
         logger.warning("clarifier run failed: %s; safe fallback", exc)
-        return dict(_SAFE_FALLBACK)
+        if _is_transient_error(exc):
+            n = _record_transient_failure()
+            if n >= _FOUNDRY_UNHEALTHY_THRESHOLD:
+                return _safe_fallback(
+                    "foundry_unhealthy", foundry_unhealthy=True
+                )
+            return _safe_fallback("transient_error")
+        return _safe_fallback("run_failed")
 
     if not raw:
-        return dict(_SAFE_FALLBACK)
+        return _safe_fallback("empty_response")
 
     try:
         plan = json.loads(raw)
     except (json.JSONDecodeError, ValueError) as exc:
         logger.warning("clarifier returned non-JSON: %s; safe fallback", exc)
-        return dict(_SAFE_FALLBACK)
+        return _safe_fallback("json_invalid")
 
     try:
         jsonschema.validate(instance=plan, schema=schema)
@@ -152,10 +221,23 @@ async def run_clarifier(*, user_text: str, prior: dict) -> dict:
             "clarifier output failed schema validation: %s; safe fallback",
             exc.message,
         )
-        return dict(_SAFE_FALLBACK)
+        return _safe_fallback("schema_validation")
 
     plan.setdefault("filters", {})
     plan.setdefault("ask", None)
+    # Successful turn — reset the consecutive-failure counter so a single
+    # successful call recovers from earlier transient blips.
+    _reset_failure_counter()
+
+    if plan.get("action") == "ask" and isinstance(plan.get("ask"), dict):
+        slot = plan["ask"].get("slot")
+        telemetry.emit_event(
+            telemetry.EVT_CLARIFIER_ASKED,
+            {
+                "slot": str(slot) if slot is not None else "",
+                "asked_count": len(prior.get("asked") or []),
+            },
+        )
     return plan
 
 

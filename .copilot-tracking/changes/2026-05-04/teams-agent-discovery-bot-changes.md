@@ -195,3 +195,57 @@ az ad app permission admin-consent --id <BOT_APP_ID>
 ```
 
 Operator-run validation (Playground smoke, Teams sideload, latency measurement, observability spot-check) is documented in [`teams_bot/README.md`](../../../teams_bot/README.md#validation-runbook).
+
+
+## Implementation Phase 8: Follow-Ups
+
+### Added
+
+* `scripts/lib/teams-bot-common.ps1` — Shared helper library dot-sourced by both `deploy-teams-bot.ps1` and the new `provision-entra-app.ps1` wrapper. Exports `$script:TeamsClientIds`, `$script:RequiredApiPermissions`, and the functions `Write-Section`, `Invoke-AzCli`, `Ensure-ResourceGroup`, `New-OboCertificate` (now also returns `Thumbprint`), `Get-Base64FileBytes`, `New-HmacKeyBase64`, `Add-AppKeyCredential`, `Get-OrCreateEntraApp`, `Invoke-AdminConsent` (new), `Invoke-BicepDeploy`, and `Get-GitShortSha`. Eliminates the inline-helpers duplication that previously lived inside `deploy-teams-bot.ps1`.
+
+* `scripts/provision-entra-app.ps1` — Standalone, idempotent wrapper around the Entra app + OBO cert + HMAC key + keyCredential upload + optional admin-consent flow. Accepts `-EntraAppDisplayName`, `-CertSubject`, `-CertPfxPath`, `-Force`, `-AdminConsent`. Status messages flow on the host stream via `Write-Host`; the pipeline output is exclusively a JSON document (`appId`, `objectId`, `tenantId`, `certThumbprint`, `oboCertPfxB64`, `cardStateHmacKey`, `pfxPath`, `cerPath`, `pfxGenerated`) so it can be invoked from CI / other scripts via `ConvertFrom-Json`.
+
+### Modified
+
+* `teams_bot/requirements.txt` — Pinned `microsoft-agents-hosting-aiohttp==0.9.0` (latest stable on PyPI as of 2026-05-04, transitively locking `microsoft-agents-hosting-core==0.9.0`). Added a marker comment requesting verification at the next dependency review. (Resolves WI-01; SDK API-surface verification against the installed runtime — `UserAuthorization`, `AgentApplication.activity` decorator names, etc. — remains deferred to WI-13 live operator smoke.)
+
+* `infra/teams-bot/modules/bot-service.bicep` — Removed the deprecated `appInsightsInstrumentationKey` and `appInsightsResourceId` parameters and dropped the corresponding `developerAppInsightKey` and `developerAppInsightsApplicationId` properties from the `Microsoft.BotService/botServices` resource. Application Insights is already wired into the Container App via connection string in `aca-app.bicep` (Phase 6); the Bot Service portal-level Insights link is out of scope for this bot. The module retains `msaAppId`, `msaAppType`, `msaAppTenantId`, `displayName`, `endpoint`, `isCmekEnabled`, `publicNetworkAccess`, `schemaTransformationVersion`, and `disableLocalAuth`.
+
+* `infra/teams-bot/main.bicep` — Updated the `botService` module call site to drop the now-removed `appInsightsInstrumentationKey` and `appInsightsResourceId` properties. The `observability.outputs.instrumentationKey` output remains exposed by `insights.bicep` (no consumer; harmless and kept for future re-use).
+
+* `scripts/deploy-teams-bot.ps1` — Refactored to consume `scripts/lib/teams-bot-common.ps1` (single dot-source line replaces ~300 lines of inline helpers + constants) and to delegate Entra app provisioning + cert/HMAC generation + keyCredential upload to `scripts/provision-entra-app.ps1` (invoked in-process; JSON output parsed via `ConvertFrom-Json`). Added a new top-level `[switch] $AdminConsent` parameter that is forwarded to the provision script; the deploy summary's "Next steps" block now reflects whether admin consent was already attempted versus still required as a manual `az ad app permission admin-consent --id <appId>` step. (Resolves WI-15.)
+
+### Removed
+
+(none beyond the Bicep param/property removals listed under Modified.)
+
+### Validation
+
+* `az bicep build --file infra/teams-bot/main.bicep` — clean (exit 0).
+* PowerShell AST parse on `scripts/deploy-teams-bot.ps1`, `scripts/provision-entra-app.ps1`, `scripts/lib/teams-bot-common.ps1` — 0 errors each.
+* `.\.venv\Scripts\python.exe -m pytest teams_bot/tests/ -q` — 81 passed, 1 skipped (M365 Agents SDK `importorskip`), matching prior baseline.
+
+### Python follow-ups (WI-01 / WI-06 / WI-10)
+
+#### Added
+
+* `teams_bot/telemetry.py` — App Insights custom-event facade (WI-06). Exposes singleton `get_logger()` (best-effort attaches `azure-monitor-opentelemetry` when `APPLICATIONINSIGHTS_CONNECTION_STRING` is set; degrades silently to stdlib logging on missing-SDK / configure errors), `emit_event(name, properties, measurements)` (logs at INFO with `extra={"custom_dimensions": ..., "custom_measurements": ...}`), and event-name constants `EVT_CLARIFIER_ASKED`, `EVT_CLARIFIER_DROPOFF`, `EVT_SURFACE_LATENCY`, `EVT_SURFACE_THROTTLED`, `EVT_SURFACE_ERROR`, `EVT_VERIFY_STATE_FAILED`.
+* `teams_bot/tests/test_telemetry.py` — 4 unit tests: `emit_event` shape (properties + measurements land in extras), default-empty case, import-without-connection-string is non-fatal, `get_logger` idempotency.
+
+#### Modified
+
+* `teams_bot/card_state.py` — `verify_state` emits `EVT_VERIFY_STATE_FAILED` with `{reason: "expired"|"signature"|"format"|"disallowed_key"}` before each `SecurityError` raise. The DR-02 silent-failure contract is preserved: callers still receive the same opaque exception with no leaked detail.
+* `teams_bot/clarifier.py` — Added `_is_transient_error(exc)` helper (matches `asyncio.TimeoutError`, exceptions with `status_code` in 500-599, and a small allow-list of well-known transport class names: `ServiceRequestError`, `ServiceResponseError`, `ConnectionError`, `ClientConnectorError`, `ClientOSError`, `ServerDisconnectedError`, `TimeoutError`). Added module-level `_consecutive_foundry_failures` counter (WI-10): increments on transient failure, resets on any successful run; at >= 3 consecutive transient failures `run_clarifier` returns `{"action":"search", "fallback":"foundry_unhealthy"}` instead of the plain safe-fallback. Replaced every `_SAFE_FALLBACK` return with a `_safe_fallback(reason)` helper that emits `EVT_CLARIFIER_DROPOFF` with the categorised reason. On the success path emits `EVT_CLARIFIER_ASKED` with `{slot, asked_count}` when `action == "ask"`.
+* `teams_bot/fanout.py` — `_runner` now emits `EVT_SURFACE_LATENCY {surface}` + `{ms}` on success, `EVT_SURFACE_THROTTLED {surface}` on `RateLimited`, and `EVT_SURFACE_ERROR {surface, error_class, correlation_id}` after attempts are exhausted. The terminal failure assigns a `uuid4()` correlation_id, propagates it through a new fourth arg on `PartialCb` (`on_partial(name, items, err, correlation_id)`), and `live_fanout`'s `_emit` stores it in the per-surface `progress[name]["correlation_id"]` so the UX layer can surface it. `PartialCb` typed as `Callable[..., Awaitable[None]]` for caller flexibility.
+* `teams_bot/cards.py` — `build_progress_card` accepts a new optional `header_note: str | None = None`; when provided renders an isSubtle TextBlock above "Searching your tenant…". Used by the WI-10 fallback path.
+* `teams_bot/turn.py` — Search branch detects `decision.get("fallback") == "foundry_unhealthy"` and threads `header_note="Clarifier unavailable; running broad search."` through both the placeholder send and every streaming `update_activity` call. The pre-existing terminal correlation_id log (search-branch catch-all) is unchanged; per-surface correlation_ids now flow through the progress dict for cross-referencing.
+* `teams_bot/app.py` — `build_app()` now attempts to register the SDK's `UserAuthorization` middleware (`agent_app.user_authorization = UserAuthorization(connection_name=..., auto_sign_in=False)`) with `auto_sign_in=False` to preserve DD-07 require-resend semantics. On `ImportError`, `AttributeError`, or `TypeError` (covering the SDK-pre-1.0 surface drift in WI-01) the code logs a WARNING and falls back to the existing manual `signin/tokenExchange` / `signin/verifyState` invoke handlers from Phase 5. Default `connection_name` raised from `""` to `"graph"`.
+* `teams_bot/tests/test_clarifier.py` — Added 3 WI-10 tests: 3 consecutive transient failures returns `fallback:foundry_unhealthy`, a successful call between failures resets the counter, non-transient errors never escalate to `foundry_unhealthy`. Added an autouse fixture that resets `clarifier._consecutive_foundry_failures` between tests.
+* `teams_bot/tests/test_fanout.py` — Updated three `on_partial` callbacks to the new 4-arg signature (`name, items, err, correlation_id=None`); added an assertion that the terminal-failure path emits a non-empty correlation_id alongside the error string.
+* `teams_bot/tests/test_sso.py` — Module docstring updated to note that the manual `signin/*` handlers are now the **fallback path** behind the SDK `UserAuthorization` middleware (PD-01). No behavioural test changes.
+
+#### Validation
+
+* `.\.venv\Scripts\python.exe -m pytest teams_bot/tests/ -q` — **84 passed / 1 skipped** (was 77/1 before this workstream; +7 new tests: 4 telemetry + 3 clarifier WI-10).
+* `.\.venv\Scripts\python.exe -m py_compile` on every modified Python file — exit 0.
+

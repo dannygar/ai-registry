@@ -2,6 +2,13 @@
 
 The Microsoft 365 Agents SDK is intentionally NOT imported here; the helpers
 exposed by :mod:`teams_bot.sso` are pure-Python and have no SDK dependency.
+
+Note (PD-01 / WI-01): as of Phase 8 the primary signin lifecycle is driven by
+the SDK's ``UserAuthorization`` middleware (registered in :func:`app.build_app`
+when available). The manual ``signin/tokenExchange`` and ``signin/verifyState``
+handlers exercised by the tests below are now the **fallback path** \u2014 still
+wired into ``app.py`` for environments where the SDK middleware is missing or
+the API surface has shifted.
 """
 from __future__ import annotations
 

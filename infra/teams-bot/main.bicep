@@ -146,8 +146,6 @@ module bot 'modules/bot-service.bicep' = {
     msaAppId: botAppId
     msaAppTenantId: tenantId
     endpoint: 'https://${acaApp.outputs.fqdn}/api/messages'
-    appInsightsInstrumentationKey: observability.outputs.instrumentationKey
-    appInsightsResourceId: observability.outputs.appInsightsId
   }
 }
 

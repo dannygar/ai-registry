@@ -24,12 +24,6 @@ param msaAppTenantId string
 @description('Messaging endpoint that the channel posts activities to.')
 param endpoint string
 
-@description('Application Insights instrumentation key for bot telemetry.')
-param appInsightsInstrumentationKey string = ''
-
-@description('Application Insights resource id (used by bot diagnostics).')
-param appInsightsResourceId string = ''
-
 @description('Sku name for the Bot Service.')
 @allowed([
   'F0'
@@ -51,8 +45,6 @@ resource botService 'Microsoft.BotService/botServices@2022-09-15' = {
     msaAppId: msaAppId
     msaAppType: 'SingleTenant'
     msaAppTenantId: msaAppTenantId
-    developerAppInsightKey: empty(appInsightsInstrumentationKey) ? null : appInsightsInstrumentationKey
-    developerAppInsightsApplicationId: empty(appInsightsResourceId) ? null : appInsightsResourceId
     isCmekEnabled: false
     publicNetworkAccess: 'Enabled'
     schemaTransformationVersion: '1.3'

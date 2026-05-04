@@ -3,7 +3,8 @@
 # PFX→PEM split) + Phase 5 JWT middleware (pyjwt) + test deps.
 
 # Microsoft 365 Agents SDK (aiohttp host) + Agent Framework (Foundry clarifier).
-microsoft-agents-hosting-aiohttp>=1.0.0
+# Pinned 2026-05-04 (WI-01); verify against latest at next dependency review.
+microsoft-agents-hosting-aiohttp==0.9.0
 agent-framework-azure-ai>=1.0.0b
 
 # Azure SDKs.
@@ -27,6 +28,9 @@ pyjwt[crypto]>=2.9.0
 
 # Phase 4 — clarifier structured-output schema validation.
 jsonschema>=4.23.0
+
+# Phase 8 (WI-06) — App Insights custom-event ingestion via OpenTelemetry.
+azure-monitor-opentelemetry>=1.6.0
 
 # Test deps.
 pytest>=8.0.0

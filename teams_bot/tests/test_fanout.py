@@ -13,10 +13,10 @@ from teams_bot.fanout import RateLimited, _runner, live_fanout
 
 async def test_runner_success_emits_partial_once() -> None:
     sem = asyncio.Semaphore(1)
-    seen: list[tuple[str, list, str | None]] = []
+    seen: list[tuple] = []
 
-    async def on_partial(name, items, err):
-        seen.append((name, items, err))
+    async def on_partial(name, items, err, correlation_id=None):
+        seen.append((name, items, err, correlation_id))
 
     async def list_fn():
         return [{"id": "a"}, {"id": "b"}]
@@ -26,7 +26,7 @@ async def test_runner_success_emits_partial_once() -> None:
     assert name == "foundry"
     assert items == [{"id": "a"}, {"id": "b"}]
     assert err is None
-    assert seen == [("foundry", [{"id": "a"}, {"id": "b"}], None)]
+    assert seen == [("foundry", [{"id": "a"}, {"id": "b"}], None, None)]
 
 
 async def test_runner_retries_on_rate_limited_then_succeeds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -48,8 +48,8 @@ async def test_runner_retries_on_rate_limited_then_succeeds(monkeypatch: pytest.
     sem = asyncio.Semaphore(1)
     seen: list = []
 
-    async def on_partial(name, items, err):
-        seen.append((name, items, err))
+    async def on_partial(name, items, err, correlation_id=None):
+        seen.append((name, items, err, correlation_id))
 
     name, items, err = await _runner("fabric", list_fn, sem, on_partial)
 
@@ -69,8 +69,8 @@ async def test_runner_records_error_after_three_failures(monkeypatch: pytest.Mon
 
     seen: list = []
 
-    async def on_partial(name, items, err):
-        seen.append((name, items, err))
+    async def on_partial(name, items, err, correlation_id=None):
+        seen.append((name, items, err, correlation_id))
 
     sem = asyncio.Semaphore(1)
     name, items, err = await _runner("teams", list_fn, sem, on_partial)
@@ -80,6 +80,8 @@ async def test_runner_records_error_after_three_failures(monkeypatch: pytest.Mon
     assert len(seen) == 1
     assert seen[0][0] == "teams"
     assert seen[0][2] is not None
+    # WI-06: failed runner emits a correlation_id alongside the error.
+    assert seen[0][3] is not None and len(seen[0][3]) > 0
 
 
 # ---------- live_fanout -------------------------------------------------------

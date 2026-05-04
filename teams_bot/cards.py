@@ -183,21 +183,37 @@ def build_progress_card(
     *,
     state: dict,
     message_id: str | None = None,
+    header_note: str | None = None,
 ) -> dict:
     """Build the streaming-placeholder progress card.
 
     ``progress`` maps surface name → ``{"count": int, "error": str | None}``.
     Surfaces missing from the dict render as "searching…".
+
+    ``header_note`` (WI-10): optional text rendered above the search header.
+    Used to surface the clarifier ``foundry_unhealthy`` fallback message
+    ("Clarifier unavailable; running broad search.") so the user understands
+    why no clarifying question was asked.
     """
     signed = _signed(state)
-    body: list[dict[str, Any]] = [
+    body: list[dict[str, Any]] = []
+    if header_note:
+        body.append(
+            {
+                "type": "TextBlock",
+                "text": header_note,
+                "wrap": True,
+                "isSubtle": True,
+            }
+        )
+    body.append(
         {
             "type": "TextBlock",
             "text": "Searching your tenant…",
             "weight": "Bolder",
             "wrap": True,
         }
-    ]
+    )
 
     for key, label in _SURFACE_LABELS.items():
         entry = progress.get(key)

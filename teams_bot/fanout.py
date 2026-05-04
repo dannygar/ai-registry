@@ -10,7 +10,11 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
+import time
+import uuid
 from typing import Awaitable, Callable, Optional
+
+from teams_bot import telemetry
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +37,7 @@ class RateLimited(Exception):
         self.retry_after = retry_after
 
 
-PartialCb = Callable[[str, list, Optional[str]], Awaitable[None]]
+PartialCb = Callable[..., Awaitable[None]]
 
 
 async def _runner(
@@ -45,22 +49,50 @@ async def _runner(
     """Run ``list_fn`` under ``sem`` with up to 3 attempts and 8 s per-attempt timeout."""
     async with sem:
         last_err: Optional[str] = None
+        last_exc: Optional[BaseException] = None
         for attempt in range(3):
+            started = time.monotonic()
             try:
                 items = await asyncio.wait_for(list_fn(), timeout=8.0)
-                await on_partial(name, items, None)
+                elapsed_ms = (time.monotonic() - started) * 1000.0
+                telemetry.emit_event(
+                    telemetry.EVT_SURFACE_LATENCY,
+                    {"surface": name},
+                    {"ms": elapsed_ms},
+                )
+                await on_partial(name, items, None, None)
                 return name, items, None
             except RateLimited as e:
                 last_err = f"rate_limited:{e.retry_after}"
+                last_exc = e
+                telemetry.emit_event(
+                    telemetry.EVT_SURFACE_THROTTLED,
+                    {"surface": name},
+                    {"retry_after": float(e.retry_after)},
+                )
                 if attempt == 2:
                     break
                 await asyncio.sleep(e.retry_after + random.uniform(0, 0.5))
             except (asyncio.TimeoutError, Exception) as e:  # noqa: BLE001
                 last_err = str(e) or e.__class__.__name__
+                last_exc = e
                 if attempt == 2:
                     break
                 await asyncio.sleep(2 ** attempt)
-        await on_partial(name, [], last_err)
+        # All attempts exhausted: assign a correlation_id, emit a structured
+        # surface-error event, and propagate the id through the partial cb so
+        # the UX layer can surface it (e.g. in the failed-surface payload).
+        correlation_id = str(uuid.uuid4())
+        error_class = type(last_exc).__name__ if last_exc is not None else "unknown"
+        telemetry.emit_event(
+            telemetry.EVT_SURFACE_ERROR,
+            {
+                "surface": name,
+                "error_class": error_class,
+                "correlation_id": correlation_id,
+            },
+        )
+        await on_partial(name, [], last_err, correlation_id)
         return name, [], last_err
 
 
@@ -90,8 +122,16 @@ async def live_fanout(
     progress: dict = {}
     failed: list[str] = []
 
-    async def _emit(name: str, items: list, err: Optional[str]) -> None:
-        progress[name] = {"count": len(items), "error": err, "items": items}
+    async def _emit(
+        name: str,
+        items: list,
+        err: Optional[str],
+        correlation_id: Optional[str] = None,
+    ) -> None:
+        entry: dict = {"count": len(items), "error": err, "items": items}
+        if correlation_id is not None:
+            entry["correlation_id"] = correlation_id
+        progress[name] = entry
         if err:
             failed.append(name)
         await on_partial_cb(progress, failed)

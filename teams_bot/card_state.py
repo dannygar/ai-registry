@@ -20,6 +20,8 @@ import logging
 import os
 import time
 
+from teams_bot import telemetry
+
 logger = logging.getLogger(__name__)
 
 
@@ -82,6 +84,9 @@ def verify_state(payload: dict) -> dict:
         sig_b64 = payload["h"]
     except (KeyError, TypeError) as exc:
         logger.debug("verify_state: missing s/h: %s", exc)
+        telemetry.emit_event(
+            telemetry.EVT_VERIFY_STATE_FAILED, {"reason": "format"}
+        )
         raise SecurityError("invalid card state") from None
 
     try:
@@ -89,35 +94,56 @@ def verify_state(payload: dict) -> dict:
         sig = base64.urlsafe_b64decode(sig_b64)
     except (binascii.Error, ValueError, TypeError) as exc:
         logger.debug("verify_state: bad base64: %s", exc)
+        telemetry.emit_event(
+            telemetry.EVT_VERIFY_STATE_FAILED, {"reason": "format"}
+        )
         raise SecurityError("invalid card state") from None
 
     expected = hmac.new(_signing_key(), body, hashlib.sha256).digest()
     if not hmac.compare_digest(sig, expected):
         logger.debug("verify_state: hmac mismatch")
+        telemetry.emit_event(
+            telemetry.EVT_VERIFY_STATE_FAILED, {"reason": "signature"}
+        )
         raise SecurityError("invalid card state")
 
     try:
         state = json.loads(body)
     except (json.JSONDecodeError, ValueError) as exc:
         logger.debug("verify_state: bad json: %s", exc)
+        telemetry.emit_event(
+            telemetry.EVT_VERIFY_STATE_FAILED, {"reason": "format"}
+        )
         raise SecurityError("invalid card state") from None
 
     if not isinstance(state, dict):
         logger.debug("verify_state: state not dict")
+        telemetry.emit_event(
+            telemetry.EVT_VERIFY_STATE_FAILED, {"reason": "format"}
+        )
         raise SecurityError("invalid card state")
 
     ts = state.get("ts", 0)
     if not isinstance(ts, (int, float)) or time.time() - ts > MAX_AGE_SEC:
         logger.debug("verify_state: expired or bad ts")
+        telemetry.emit_event(
+            telemetry.EVT_VERIFY_STATE_FAILED, {"reason": "expired"}
+        )
         raise SecurityError("invalid card state")
 
     filters = state.get("filters") or {}
     if not isinstance(filters, dict):
         logger.debug("verify_state: filters not dict")
+        telemetry.emit_event(
+            telemetry.EVT_VERIFY_STATE_FAILED, {"reason": "format"}
+        )
         raise SecurityError("invalid card state")
 
     if set(filters.keys()) - ALLOWED_FILTER_KEYS:
         logger.debug("verify_state: disallowed filter keys")
+        telemetry.emit_event(
+            telemetry.EVT_VERIFY_STATE_FAILED, {"reason": "disallowed_key"}
+        )
         raise SecurityError("invalid card state")
 
     return state

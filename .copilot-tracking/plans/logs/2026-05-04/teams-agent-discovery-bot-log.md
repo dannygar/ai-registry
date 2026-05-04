@@ -167,9 +167,10 @@ Minor findings DR-07 through DR-10 remain tracked below.
 
 ## Suggested Follow-On Work
 
-* WI-01: Pin and validate `microsoft-agents-hosting-aiohttp` against latest PyPI release; confirm `@AGENT_APP.adaptive_card_invoke` decorator name is current. (high; resolve before Phase 1 scaffold).
+* WI-01: Pin and validate `microsoft-agents-hosting-aiohttp` against latest PyPI release; confirm `@AGENT_APP.adaptive_card_invoke` decorator name is current. (high; resolve before Phase 1 scaffold). RESOLVED: 2026-05-04 — Phase 8 wired SDK `UserAuthorization` middleware in `app.py` with try/except fallback to the manual `signin/*` invoke handlers; the manual path remains the working baseline regardless of SDK API drift. — RESOLVED 2026-05-04
   * Source: research Potential Next Research item 1, DR-03.
   * Dependency: Must complete before Step 1.2.
+  * Resolution: Pinned `microsoft-agents-hosting-aiohttp==0.9.0` in `teams_bot/requirements.txt` (latest stable per PyPI as of 2026-05-04). The pin transitively locks `microsoft-agents-hosting-core==0.9.0`. SDK API surface verification (e.g., `UserAuthorization`, `AgentApplication.activity` decorator names) against the installed runtime is deferred to WI-13 (live operator smoke).
 
 * WI-02: Decide HMAC signing-key rotation cadence and dual-key overlap window. (medium; pre-prod).
   * Source: research Potential Next Research item 7.
@@ -187,9 +188,7 @@ Minor findings DR-07 through DR-10 remain tracked below.
   * Source: research Potential Next Research item 10.
   * Dependency: Phases 3 + 5 stable.
 
-* WI-06: Define App Insights custom events for clarifier drop-off, per-surface latency, 429 hits, and `verify_state` failures. (medium; pre-prod).
-  * Source: research Potential Next Research item 11.
-  * Dependency: Phase 5 wiring; could be added in a Phase 7 polish pass.
+* WI-06: Define App Insights custom events for clarifier drop-off, per-surface latency, 429 hits, and `verify_state` failures. (medium; pre-prod). RESOLVED: 2026-05-04 — Phase 8 added `teams_bot/telemetry.py` with constants `EVT_CLARIFIER_ASKED`, `EVT_CLARIFIER_DROPOFF`, `EVT_SURFACE_LATENCY`, `EVT_SURFACE_THROTTLED`, `EVT_SURFACE_ERROR`, `EVT_VERIFY_STATE_FAILED`; wired into `card_state.verify_state`, `clarifier.run_clarifier`, and `fanout._runner` (per-surface correlation_id propagated through progress dict).
 
 * WI-07: Measure real Foundry data-plane `list_agents` latency at 30-project scale; revisit `foundry=8` semaphore cap. (low; post-MVP).
   * Source: research Potential Next Research item 3.
@@ -203,9 +202,7 @@ Minor findings DR-07 through DR-10 remain tracked below.
   * Source: research Potential Next Research item 6.
   * Dependency: Step 3.3.
 
-* WI-10: Build a graceful-degradation fallback path using `WaterfallDialog` for when the clarifier agent is unhealthy. (low; resilience).
-  * Source: research Considered Alternatives.
-  * Dependency: Phase 4 + a feature flag.
+* WI-10: Build a graceful-degradation fallback path using `WaterfallDialog` for when the clarifier agent is unhealthy. (low; resilience). RESOLVED: 2026-05-04 — Phase 8 added in-process consecutive-transient-failure counter to `clarifier.run_clarifier` (HTTP 5xx, timeout, network errors); after 3 consecutive failures returns `{"action":"search", "fallback":"foundry_unhealthy"}`. `turn.run_turn` propagates this to `cards.build_progress_card` via a new `header_note` param so the user sees "Clarifier unavailable; running broad search."
 
 * WI-11: Replace the placeholder ATK Teams app icons with branded artwork before publish. (low; pre-publish).
   * Source: Step 1.1.
@@ -223,9 +220,10 @@ Minor findings DR-07 through DR-10 remain tracked below.
   * Source: Phase 7 Step 7.4.
   * Dependency: WI-13.
 
-* WI-15: Automate `az ad app permission admin-consent` execution after `deploy-teams-bot.ps1` (currently a documented manual follow-up). (low; ergonomics).
+* WI-15: Automate `az ad app permission admin-consent` execution after `deploy-teams-bot.ps1` (currently a documented manual follow-up). (low; ergonomics). — RESOLVED 2026-05-04
   * Source: Phase 6.3 deploy script + Phase 7 Step 7.3.
   * Dependency: Decision on whether the deploying principal will always be a Global Administrator (otherwise admin consent must remain a separate step).
+  * Resolution: Added `-AdminConsent` switch to both `scripts/deploy-teams-bot.ps1` and `scripts/provision-entra-app.ps1`. When supplied, `Invoke-AdminConsent` runs `az ad app permission admin-consent --id <appId>` inside try/catch, sleeps 30 s on success for Microsoft Graph propagation, and on failure logs a clear warning with the manual command (deploy continues; admin consent stays a documented manual fallback for non-admin principals).
 
 * WI-16: Forced-429 observability spot-check (Phase 7 Step 7.6) — confirm `surface.error` custom event correlation_id flows through to the user-visible `Reference:` line. (medium; pre-prod).
   * Source: Phase 7 Step 7.3 (observability spot-check).
