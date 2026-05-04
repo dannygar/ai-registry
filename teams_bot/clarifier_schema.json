@@ -1,0 +1,55 @@
+{
+  "name": "AgentFinderClarifierResponse",
+  "strict": true,
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["filters", "action"],
+  "properties": {
+    "filters": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "surface": {
+          "type": ["string", "null"],
+          "enum": ["foundry", "power_platform", "fabric", "teams", "any", null]
+        },
+        "capability": { "type": ["string", "null"] },
+        "owner_or_team": { "type": ["string", "null"] },
+        "data_domain": { "type": ["string", "null"] },
+        "language": { "type": ["string", "null"] }
+      }
+    },
+    "action": {
+      "type": "string",
+      "enum": ["ask", "search", "present"]
+    },
+    "ask": {
+      "type": ["object", "null"],
+      "additionalProperties": false,
+      "properties": {
+        "slot": {
+          "type": "string",
+          "enum": ["surface", "capability", "owner_or_team", "data_domain", "language"]
+        },
+        "question": { "type": "string" },
+        "choices": {
+          "type": "array",
+          "items": {
+            "oneOf": [
+              { "type": "string" },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["title", "value"],
+                "properties": {
+                  "title": { "type": "string" },
+                  "value": { "type": "string" }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
